@@ -1,0 +1,25 @@
+name: Safety Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: safety-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download repository safely
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run safety checks
+        run: python3 scripts/safety_check.py
