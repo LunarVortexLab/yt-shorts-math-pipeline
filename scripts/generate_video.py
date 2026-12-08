@@ -27,6 +27,10 @@ FPS = 30
 DURATION_SECONDS = 24
 TOTAL_FRAMES = FPS * DURATION_SECONDS
 
+SCALE = 0.55
+W = int(WIDTH * SCALE)
+H = int(HEIGHT * SCALE)
+
 ALLOWED_STYLES = [1, 2, 3, 4]
 BLOCKED_STYLES = [5]
 
@@ -72,15 +76,22 @@ def ensure_safety_policy():
     print("OK: Safety policy loaded. Style 5 is blocked.")
 
 
-def ensure_pending_is_clear():
+def ensure_pending_allows_preview_replacement():
     if not PENDING_PATH.exists():
         fail("Missing state/pending.json")
 
-    pending = load_json(PENDING_PATH)
-    if pending.get("pending") is not None:
-        fail("A previous video is still pending. Refusing to generate a new one.")
+    pending_data = load_json(PENDING_PATH)
+    pending = pending_data.get("pending")
 
-    print("OK: No pending video is waiting for approval.")
+    if pending is None:
+        print("OK: No pending video is waiting for approval.")
+        return
+
+    if pending.get("upload_allowed") is False:
+        print("OK: Existing non-uploadable preview can be replaced.")
+        return
+
+    fail("A previous uploadable/pending video exists. Refusing to generate a new one.")
 
 
 def choose_next_style(requested_style=None):
@@ -123,18 +134,81 @@ def hsv_color(h, s=0.95, v=1.0):
     return int(r * 255), int(g * 255), int(b * 255)
 
 
-def dark_background(draw, rng):
-    draw.rectangle((0, 0, WIDTH, HEIGHT), fill=(3, 5, 14))
-    for i in range(80):
-        x = rng.randint(0, WIDTH - 1)
-        y = rng.randint(0, HEIGHT - 1)
-        brightness = rng.randint(18, 60)
-        draw.point((x, y), fill=(brightness, brightness, brightness + 20))
+def mix(c1, c2, amount):
+    return (
+        int(c1[0] * (1 - amount) + c2[0] * amount),
+        int(c1[1] * (1 - amount) + c2[1] * amount),
+        int(c1[2] * (1 - amount) + c2[2] * amount),
+    )
 
 
-def glow_circle(layer, x, y, radius, color, alpha=220):
+def new_base(seed, progress):
+    rng = make_rng(seed)
+
+    y = np.linspace(0, 1, H, dtype=np.float32)[:, None]
+    x = np.linspace(0, 1, W, dtype=np.float32)[None, :]
+
+    top = np.array([2, 4, 18], dtype=np.float32)
+    middle = np.array([5, 8, 28], dtype=np.float32)
+    bottom = np.array([1, 2, 8], dtype=np.float32)
+
+    upper_t = np.clip(y / 0.55, 0, 1)
+    lower_t = np.clip((y - 0.55) / 0.45, 0, 1)
+
+    upper_rows = top * (1 - upper_t) + middle * upper_t
+    lower_rows = middle * (1 - lower_t) + bottom * lower_t
+    row_gradient = np.where(y < 0.55, upper_rows, lower_rows)
+
+    image_array = np.repeat(row_gradient[:, None, :], W, axis=1)
+
+    vignette_x = np.abs(x - 0.5) * 2
+    vignette_y = np.abs(y - 0.5) * 2
+    vignette = np.clip(vignette_x * 0.45 + vignette_y * 0.35, 0, 1)
+
+    image_array = image_array * (1 - vignette[:, :, None] * 0.35)
+    image_array = np.clip(image_array, 0, 255).astype(np.uint8)
+
+    image = Image.fromarray(image_array, mode="RGB")
+    draw = ImageDraw.Draw(image, "RGBA")
+
+    cx, cy = W // 2, H // 2 + int(42 * SCALE)
+
+    for i in range(10):
+        radius = int((120 + i * 90 + progress * 45) * SCALE)
+        alpha = max(5, 38 - i * 3)
+        color = hsv_color(0.56 + i * 0.035 + progress * 0.12, 0.6, 1.0)
+        draw.ellipse(
+            (cx - radius, cy - radius, cx + radius, cy + radius),
+            outline=(color[0], color[1], color[2], alpha),
+            width=max(1, int(2 * SCALE)),
+        )
+
+    for i in range(160):
+        px = rng.randrange(0, W)
+        py = rng.randrange(0, H)
+        twinkle = 0.35 + 0.65 * abs(math.sin(progress * math.tau * 2 + i * 0.71))
+        brightness = int(rng.randrange(32, 110) * twinkle)
+        draw.point((px, py), fill=(brightness, brightness, min(255, brightness + 60), 120))
+
+    return image
+
+
+def add_bloom(base, glow_layer):
+    blurred_big = glow_layer.filter(ImageFilter.GaussianBlur(radius=max(3, int(7 * SCALE))))
+    blurred_small = glow_layer.filter(ImageFilter.GaussianBlur(radius=max(1, int(2.4 * SCALE))))
+    combined = Image.alpha_composite(base.convert("RGBA"), blurred_big)
+    combined = Image.alpha_composite(combined, blurred_small)
+    combined = Image.alpha_composite(combined, glow_layer)
+    return combined.convert("RGB")
+
+
+def upscale(image):
+    return image.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+
+
+def glow_circle(layer, x, y, radius, color, alpha=230):
     draw = ImageDraw.Draw(layer, "RGBA")
-    for scale, a in [(4.0, 28), (2.4, 48), (1.5, 80), (1.0, alpha)]:
+    for scale, a in [(5.2, 18), (3.1, 34), (1.8, 76), (1.0, alpha)]:
         r = radius * scale
         draw.ellipse(
             (x - r, y - r, x + r, y + r),
@@ -142,216 +216,307 @@ def glow_circle(layer, x, y, radius, color, alpha=220):
         )
 
 
-def draw_center_title(draw, text, style_id):
-    label = f"{style_id}. {text}"
-    draw.text((54, 64), label, fill=(235, 242, 255))
-    draw.text((54, 104), "Original procedural math animation", fill=(120, 145, 180))
+def line_glow(draw, points, color, width, alpha):
+    if len(points) < 2:
+        return
+
+    draw.line(points, fill=(color[0], color[1], color[2], int(alpha * 0.10)), width=max(1, int(width * 4)))
+    draw.line(points, fill=(color[0], color[1], color[2], int(alpha * 0.22)), width=max(1, int(width * 2)))
+    draw.line(points, fill=(color[0], color[1], color[2], alpha), width=max(1, int(width)))
+
+
+def draw_title(image, style_id, text):
+    draw = ImageDraw.Draw(image, "RGBA")
+    box_h = int(105 * SCALE)
+
+    draw.rounded_rectangle(
+        (int(28 * SCALE), int(34 * SCALE), W - int(28 * SCALE), int(34 * SCALE) + box_h),
+        radius=int(28 * SCALE),
+        fill=(0, 0, 0, 80),
+        outline=(120, 180, 255, 42),
+        width=max(1, int(2 * SCALE)),
+    )
+
+    draw.text((int(52 * SCALE), int(54 * SCALE)), f"{style_id}. {text}", fill=(245, 248, 255, 245))
+    draw.text((int(52 * SCALE), int(86 * SCALE)), "unique seed | cloud generated | approval required", fill=(145, 170, 210, 220))
 
 
 def draw_spirograph_frame(frame_index, seed):
-    rng = make_rng(seed)
-    image = Image.new("RGB", (WIDTH, HEIGHT), (3, 5, 14))
-    draw = ImageDraw.Draw(image)
-    dark_background(draw, rng)
-
-    cx, cy = WIDTH // 2, HEIGHT // 2 + 70
-    base_radius = 360
-    inner_radius = 128 + (seed % 50)
-    d = 210 + (seed % 80)
-
     progress = frame_index / max(1, TOTAL_FRAMES - 1)
-    angle_shift = progress * math.tau * 2.0
+
+    image = new_base(seed, progress)
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer, "RGBA")
+
+    cx, cy = W // 2, H // 2 + int(54 * SCALE)
+
+    R = int((390 + (seed % 35)) * SCALE)
+    r = int((102 + (seed % 55)) * SCALE)
+    d = int((225 + ((seed // 5) % 105)) * SCALE)
+
+    loops = 13.5
+    trail_points = 1300
+    draw_count = int(180 + progress * trail_points)
+    angle_shift = progress * math.tau * 2.6
+
     points = []
 
-    trail_points = 720
-    draw_count = int(80 + progress * trail_points)
-
     for i in range(draw_count):
-        t = (i / trail_points) * math.tau * 9.0 + angle_shift
-        x = cx + (base_radius - inner_radius) * math.cos(t) + d * math.cos(((base_radius - inner_radius) / inner_radius) * t)
-        y = cy + (base_radius - inner_radius) * math.sin(t) - d * math.sin(((base_radius - inner_radius) / inner_radius) * t)
+        t = (i / trail_points) * math.tau * loops + angle_shift
+        x = cx + (R - r) * math.cos(t) + d * math.cos(((R - r) / r) * t)
+        y = cy + (R - r) * math.sin(t) - d * math.sin(((R - r) / r) * t)
         points.append((x, y))
 
-    layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    layer_draw = ImageDraw.Draw(layer, "RGBA")
+    for pass_id in range(3):
+        offset_points = []
+        offset = (pass_id - 1) * int(3 * SCALE)
 
-    for i in range(1, len(points)):
-        fade = i / len(points)
-        color = hsv_color(0.65 + fade * 0.9 + seed * 0.001, 0.9, 1.0)
-        alpha = int(40 + 200 * fade)
-        width = int(2 + 5 * fade)
-        layer_draw.line(
-            (points[i - 1][0], points[i - 1][1], points[i][0], points[i][1]),
-            fill=(color[0], color[1], color[2], alpha),
-            width=width,
-        )
+        for x, y in points:
+            offset_points.append((x + offset, y - offset))
 
-    ring_color = hsv_color(0.55 + progress * 0.2)
-    layer_draw.ellipse(
-        (cx - base_radius, cy - base_radius, cx + base_radius, cy + base_radius),
-        outline=(ring_color[0], ring_color[1], ring_color[2], 90),
-        width=5,
+        hue = 0.58 + progress * 0.24 + pass_id * 0.08 + seed * 0.0007
+        color = hsv_color(hue, 0.92, 1.0)
+        line_glow(draw, offset_points, color, int((2.2 + pass_id) * SCALE), 160)
+
+    ring_hue = 0.50 + progress * 0.35
+    ring_color = hsv_color(ring_hue, 0.75, 1.0)
+
+    draw.ellipse(
+        (cx - R, cy - R, cx + R, cy + R),
+        outline=(ring_color[0], ring_color[1], ring_color[2], 100),
+        width=max(2, int(4 * SCALE)),
+    )
+
+    arm_angle = progress * math.tau * 2.6
+    small_cx = cx + (R - r) * math.cos(arm_angle)
+    small_cy = cy + (R - r) * math.sin(arm_angle)
+
+    draw.ellipse(
+        (small_cx - r, small_cy - r, small_cx + r, small_cy + r),
+        outline=(255, 255, 255, 70),
+        width=max(1, int(3 * SCALE)),
+    )
+
+    draw.line(
+        (cx, cy, small_cx, small_cy),
+        fill=(180, 220, 255, 45),
+        width=max(1, int(2 * SCALE)),
     )
 
     if points:
         x, y = points[-1]
-        glow_circle(layer, x, y, 18, hsv_color(0.05 + progress))
+        glow_circle(layer, x, y, int(18 * SCALE), hsv_color(0.04 + progress * 0.9), 245)
 
-    layer = layer.filter(ImageFilter.GaussianBlur(radius=0.35))
-    image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
-    draw = ImageDraw.Draw(image)
-    draw_center_title(draw, "Spirograph Traces", 1)
-    return image
+        rng = make_rng(seed + frame_index // 6)
+        for _ in range(26):
+            a = rng.random() * math.tau
+            length = rng.uniform(8, 52) * SCALE
+            c = hsv_color(0.05 + rng.random() * 0.18 + progress, 0.9, 1.0)
+            draw.line(
+                (x, y, x + math.cos(a) * length, y + math.sin(a) * length),
+                fill=(c[0], c[1], c[2], 70),
+                width=1,
+            )
+
+    final = add_bloom(image, layer)
+    draw_title(final, 1, "Spirograph Traces")
+    return upscale(final)
 
 
 def draw_lissajous_frame(frame_index, seed):
-    rng = make_rng(seed)
-    image = Image.new("RGB", (WIDTH, HEIGHT), (2, 4, 16))
-    draw = ImageDraw.Draw(image)
-    dark_background(draw, rng)
-
-    cx, cy = WIDTH // 2, HEIGHT // 2 + 80
     progress = frame_index / max(1, TOTAL_FRAMES - 1)
 
+    image = new_base(seed + 222, progress)
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer, "RGBA")
+
+    cx, cy = W // 2, H // 2 + int(60 * SCALE)
+
     a = 3 + (seed % 3)
-    b_start = 4 + ((seed // 7) % 3)
-    b = b_start + progress * 1.6
-    phase = progress * math.tau * 2.5 + (seed % 100) / 100
+    b = 4.4 + ((seed // 7) % 4) * 0.35 + progress * 2.4
+    phase = progress * math.tau * 2.8 + (seed % 100) / 100
 
-    amp_x = 405
-    amp_y = 590
-    trail_len = 620
-    points = []
+    amp_x = int(430 * SCALE)
+    amp_y = int(650 * SCALE)
 
-    for i in range(trail_len):
-        u = i / trail_len
-        t = progress * math.tau * 3.0 + u * math.tau * 3.2
-        x = cx + amp_x * math.sin(a * t + phase)
-        y = cy + amp_y * math.sin(b * t)
-        points.append((x, y, u))
+    for ribbon in range(5):
+        points = []
+        trail_len = 620
+        phase_offset = ribbon * 0.13
 
-    layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    layer_draw = ImageDraw.Draw(layer, "RGBA")
+        for i in range(trail_len):
+            u = i / trail_len
+            t = progress * math.tau * 3.25 + u * math.tau * 3.3 - ribbon * 0.015
+            x = cx + amp_x * math.sin(a * t + phase + phase_offset)
+            y = cy + amp_y * math.sin(b * t + phase_offset * 0.7)
+            points.append((x, y))
 
-    for i in range(1, len(points)):
-        fade = i / len(points)
-        color = hsv_color(0.48 + fade * 0.32 + progress * 0.15, 0.85, 1.0)
-        alpha = int(18 + 220 * fade)
-        width = int(2 + 6 * fade)
-        layer_draw.line(
-            (points[i - 1][0], points[i - 1][1], points[i][0], points[i][1]),
-            fill=(color[0], color[1], color[2], alpha),
-            width=width,
-        )
+        hue = 0.46 + ribbon * 0.07 + progress * 0.17
+        color = hsv_color(hue, 0.9, 1.0)
+        line_glow(draw, points, color, int((2.0 + ribbon * 0.4) * SCALE), 150)
 
-    x, y, _ = points[-1]
-    glow_circle(layer, x, y, 20, hsv_color(0.86 + progress * 0.4))
+    grid_color = hsv_color(0.62 + progress * 0.12, 0.5, 1.0)
 
-    image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
-    draw = ImageDraw.Draw(image)
-    draw_center_title(draw, "Lissajous Curves", 2)
+    for i in range(9):
+        x = int(cx - amp_x + (amp_x * 2) * i / 8)
+        draw.line((x, cy - amp_y, x, cy + amp_y), fill=(grid_color[0], grid_color[1], grid_color[2], 20), width=1)
 
-    ratio_text = f"ratio {a}:{b:.2f}"
-    draw.text((54, HEIGHT - 110), ratio_text, fill=(160, 210, 255))
-    return image
+    for i in range(13):
+        y = int(cy - amp_y + (amp_y * 2) * i / 12)
+        draw.line((cx - amp_x, y, cx + amp_x, y), fill=(grid_color[0], grid_color[1], grid_color[2], 16), width=1)
+
+    t_now = progress * math.tau * 3.25 + math.tau * 3.3
+    x = cx + amp_x * math.sin(a * t_now + phase)
+    y = cy + amp_y * math.sin(b * t_now)
+
+    glow_circle(layer, x, y, int(22 * SCALE), hsv_color(0.88 + progress * 0.5), 245)
+
+    final = add_bloom(image, layer)
+    draw_title(final, 2, "Lissajous Curves")
+
+    info = ImageDraw.Draw(final, "RGBA")
+    info.text(
+        (int(52 * SCALE), H - int(95 * SCALE)),
+        f"frequency ratio morphing: {a}:{b:.2f}",
+        fill=(160, 218, 255, 230),
+    )
+
+    return upscale(final)
 
 
 def draw_bouncing_balls_frame(frame_index, seed):
-    rng = make_rng(seed)
-    image = Image.new("RGB", (WIDTH, HEIGHT), (2, 3, 12))
-    draw = ImageDraw.Draw(image)
-    dark_background(draw, rng)
-
-    cx, cy = WIDTH // 2, HEIGHT // 2 + 70
-    ring_radius = 410
     progress = frame_index / max(1, TOTAL_FRAMES - 1)
-    rotation = progress * math.tau * 1.7
 
-    layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    layer_draw = ImageDraw.Draw(layer, "RGBA")
+    image = new_base(seed + 444, progress)
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer, "RGBA")
 
-    for k in range(3):
-        rr = ring_radius + k * 8
-        color = hsv_color(0.56 + k * 0.05 + progress * 0.2)
-        layer_draw.ellipse(
+    cx, cy = W // 2, H // 2 + int(55 * SCALE)
+    ring_radius = int(425 * SCALE)
+    rotation = progress * math.tau * 1.9
+
+    for k in range(5):
+        rr = ring_radius + int(k * 7 * SCALE)
+        color = hsv_color(0.54 + progress * 0.22 + k * 0.025, 0.75, 1.0)
+        draw.ellipse(
             (cx - rr, cy - rr, cx + rr, cy + rr),
-            outline=(color[0], color[1], color[2], 60),
-            width=3,
+            outline=(color[0], color[1], color[2], 46),
+            width=max(1, int(2 * SCALE)),
         )
 
-    for i in range(7):
-        local_seed = seed + i * 97
-        phase = (local_seed % 1000) / 1000 * math.tau
-        speed_x = 1.1 + (i % 3) * 0.33
-        speed_y = 1.4 + (i % 4) * 0.27
+    for i in range(48):
+        angle = rotation + i * math.tau / 48
+        inner = ring_radius - int(16 * SCALE)
+        outer = ring_radius + int(18 * SCALE)
 
-        x0 = math.sin(progress * math.tau * speed_x * 3.3 + phase)
-        y0 = math.sin(progress * math.tau * speed_y * 3.3 + phase * 0.7)
+        x1 = cx + math.cos(angle) * inner
+        y1 = cy + math.sin(angle) * inner
+        x2 = cx + math.cos(angle) * outer
+        y2 = cy + math.sin(angle) * outer
 
-        x = x0 * ring_radius * 0.72
-        y = y0 * ring_radius * 0.72
+        col = hsv_color(i / 48 + progress * 0.2, 0.7, 1.0)
+        draw.line((x1, y1, x2, y2), fill=(col[0], col[1], col[2], 55), width=1)
 
-        rot_x = x * math.cos(rotation) - y * math.sin(rotation)
-        rot_y = x * math.sin(rotation) + y * math.cos(rotation)
+    ball_count = 10
 
-        px = cx + rot_x
-        py = cy + rot_y
+    for i in range(ball_count):
+        phase = ((seed + i * 119) % 1000) / 1000 * math.tau
+        speed_x = 1.15 + (i % 4) * 0.25
+        speed_y = 1.36 + (i % 5) * 0.21
+        color = hsv_color(i / ball_count + progress * 0.38, 0.92, 1.0)
+        radius = int((13 + i * 1.4) * SCALE)
 
-        distance = math.sqrt(rot_x * rot_x + rot_y * rot_y)
-        impact = abs(distance - ring_radius * 0.72) < 7 or abs(x0) > 0.985 or abs(y0) > 0.985
+        trail = []
 
-        color = hsv_color(i / 7 + progress * 0.35, 0.9, 1.0)
-        radius = 18 + i * 2
+        for j in range(26):
+            p = max(0, progress - j / TOTAL_FRAMES * 3.5)
+
+            x0 = math.sin(p * math.tau * speed_x * 3.4 + phase)
+            y0 = math.sin(p * math.tau * speed_y * 3.4 + phase * 0.73)
+
+            x = x0 * ring_radius * 0.74
+            y = y0 * ring_radius * 0.74
+
+            rot_x = x * math.cos(rotation) - y * math.sin(rotation)
+            rot_y = x * math.sin(rotation) + y * math.cos(rotation)
+
+            trail.append((cx + rot_x, cy + rot_y))
+
+        for j in range(1, len(trail)):
+            alpha = int(105 * (1 - j / len(trail)))
+            width = max(1, int((radius * 0.75) * (1 - j / len(trail))))
+            draw.line(
+                (trail[j - 1][0], trail[j - 1][1], trail[j][0], trail[j][1]),
+                fill=(color[0], color[1], color[2], alpha),
+                width=width,
+            )
+
+        px, py = trail[0]
+
+        impact = (
+            abs(math.sin(progress * math.tau * speed_x * 3.4 + phase)) > 0.982
+            or abs(math.sin(progress * math.tau * speed_y * 3.4 + phase * 0.73)) > 0.982
+        )
 
         if impact:
-            layer_draw.ellipse(
-                (px - radius * 3, py - radius * 3, px + radius * 3, py + radius * 3),
-                outline=(color[0], color[1], color[2], 150),
-                width=4,
+            draw.ellipse(
+                (px - radius * 4, py - radius * 4, px + radius * 4, py + radius * 4),
+                outline=(color[0], color[1], color[2], 170),
+                width=max(2, int(3 * SCALE)),
             )
-            layer_draw.text((px + 26, py - 34), "♪", fill=(color[0], color[1], color[2], 210))
+            draw.text((px + radius * 2.5, py - radius * 3.2), "note", fill=(255, 255, 255, 220))
 
-        glow_circle(layer, px, py, radius, color, alpha=230)
+        glow_circle(layer, px, py, radius, color, 245)
 
-    image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
-    draw = ImageDraw.Draw(image)
-    draw_center_title(draw, "Bouncing Balls in a Spinning Ring", 3)
-    return image
+    final = add_bloom(image, layer)
+    draw_title(final, 3, "Bouncing Balls in a Spinning Ring")
+    return upscale(final)
 
 
 def draw_orbit_trails_frame(frame_index, seed):
-    rng = make_rng(seed)
-    image = Image.new("RGB", (WIDTH, HEIGHT), (1, 3, 12))
-    draw = ImageDraw.Draw(image)
-    dark_background(draw, rng)
-
-    cx, cy = WIDTH // 2, HEIGHT // 2 + 65
     progress = frame_index / max(1, TOTAL_FRAMES - 1)
 
-    layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
-    layer_draw = ImageDraw.Draw(layer, "RGBA")
+    image = new_base(seed + 666, progress)
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer, "RGBA")
 
-    dot_count = 28
-    trail_steps = 90
+    cx, cy = W // 2, H // 2 + int(55 * SCALE)
+
+    dot_count = 42
+    trail_steps = 86
+
+    for r in range(8):
+        radius = int((18 + r * 13 + math.sin(progress * math.tau * 2) * 3) * SCALE)
+        col = hsv_color(0.62 + r * 0.04 + progress * 0.25, 0.8, 1.0)
+        draw.ellipse(
+            (cx - radius, cy - radius, cx + radius, cy + radius),
+            outline=(col[0], col[1], col[2], 55),
+            width=max(1, int(2 * SCALE)),
+        )
 
     for i in range(dot_count):
-        radius = 100 + i * 13
-        speed = 0.45 + i * 0.035
-        phase = (i * 0.618 + seed * 0.001) * math.tau
-        wobble = 0.18 * math.sin(progress * math.tau * 2 + i)
+        base_radius = int((78 + i * 10.2) * SCALE)
+        speed = 0.38 + i * 0.018
+        phase = (i * 0.6180339887 + seed * 0.0008) * math.tau
+        tilt = 0.76 + 0.34 * math.sin(i * 1.7)
+        wobble = 0.22 * math.sin(progress * math.tau * 2.4 + i)
 
         previous = None
+
         for j in range(trail_steps):
             age = j / trail_steps
-            t = progress * math.tau * speed * 4 - age * 0.9 + phase
-            x = cx + radius * math.cos(t) + 60 * math.sin(t * 2.0 + wobble)
-            y = cy + radius * math.sin(t * 1.4 + wobble) * 1.35
-            color = hsv_color(i / dot_count + progress * 0.2, 0.78, 1.0)
-            alpha = int(8 + 145 * (1 - age))
-            width = max(1, int(4 * (1 - age)))
+            t = progress * math.tau * speed * 6.4 - age * 1.55 + phase
+            r = base_radius + int(26 * SCALE) * math.sin(t * 2.3 + i)
+
+            x = cx + r * math.cos(t) + int(44 * SCALE) * math.sin(t * 2.0 + wobble)
+            y = cy + r * math.sin(t) * tilt + int(28 * SCALE) * math.cos(t * 1.7)
+
+            color = hsv_color(i / dot_count + progress * 0.25, 0.86, 1.0)
+            alpha = int(150 * (1 - age) ** 1.45)
+            width = max(1, int(3.8 * SCALE * (1 - age)))
 
             if previous:
-                layer_draw.line(
+                draw.line(
                     (previous[0], previous[1], x, y),
                     fill=(color[0], color[1], color[2], alpha),
                     width=width,
@@ -359,15 +524,17 @@ def draw_orbit_trails_frame(frame_index, seed):
 
             previous = (x, y)
 
-        t = progress * math.tau * speed * 4 + phase
-        x = cx + radius * math.cos(t) + 60 * math.sin(t * 2.0 + wobble)
-        y = cy + radius * math.sin(t * 1.4 + wobble) * 1.35
-        glow_circle(layer, x, y, 7, hsv_color(i / dot_count + progress * 0.2), alpha=230)
+        t = progress * math.tau * speed * 6.4 + phase
+        r = base_radius + int(26 * SCALE) * math.sin(t * 2.3 + i)
 
-    image = Image.alpha_composite(image.convert("RGBA"), layer).convert("RGB")
-    draw = ImageDraw.Draw(image)
-    draw_center_title(draw, "Orbit Trails", 4)
-    return image
+        x = cx + r * math.cos(t) + int(44 * SCALE) * math.sin(t * 2.0 + wobble)
+        y = cy + r * math.sin(t) * tilt + int(28 * SCALE) * math.cos(t * 1.7)
+
+        glow_circle(layer, x, y, int(6.6 * SCALE), hsv_color(i / dot_count + progress * 0.25), 235)
+
+    final = add_bloom(image, layer)
+    draw_title(final, 4, "Orbit Trails")
+    return upscale(final)
 
 
 def frame_for_style(style, frame_index, seed):
@@ -379,6 +546,7 @@ def frame_for_style(style, frame_index, seed):
         return draw_bouncing_balls_frame(frame_index, seed)
     if style == 4:
         return draw_orbit_trails_frame(frame_index, seed)
+
     fail("Blocked or unknown style requested")
 
 
@@ -408,7 +576,7 @@ def write_video_mp4(style, seed, output_path):
         "-preset",
         "medium",
         "-crf",
-        "20",
+        "18",
         "-movflags",
         "+faststart",
         str(output_path),
@@ -438,9 +606,11 @@ def write_video_mp4(style, seed, output_path):
 
 def sha256_file(path):
     hasher = hashlib.sha256()
+
     with path.open("rb") as file:
         for chunk in iter(lambda: file.read(1024 * 1024), b""):
             hasher.update(chunk)
+
     return hasher.hexdigest()
 
 
@@ -455,11 +625,12 @@ def update_pending(style, seed, video_path, video_hash):
             "video_sha256": video_hash,
             "created_at_unix": int(time.time()),
             "upload_allowed": False,
-            "reason_upload_blocked": "Step 2 creates silent preview only. Telegram approval and YouTube upload do not exist yet."
+            "reason_upload_blocked": "Visual preview only. Telegram approval and YouTube upload do not exist yet."
         }
     }
+
     save_json(PENDING_PATH, pending)
-    print("OK: state/pending.json records this generated preview as not uploadable.")
+    print("OK: state/pending.json records this preview as not uploadable.")
 
 
 def main():
@@ -467,23 +638,25 @@ def main():
     parser.add_argument("--style", type=int, default=None, help="Optional style number. Only 1, 2, 3, 4 are allowed.")
     parser.add_argument("--seed", type=int, default=None, help="Optional integer seed.")
     parser.add_argument("--output", default="out/test.mp4")
+
     args = parser.parse_args()
 
     ensure_safety_policy()
-    ensure_pending_is_clear()
+    ensure_pending_allows_preview_replacement()
 
     style = choose_next_style(args.style)
     seed = args.seed if args.seed is not None else int(time.time()) % 1_000_000_000
 
     if style == 5:
         fail("Style 5 is blocked.")
+
     if style not in ALLOWED_STYLES:
         fail("Only styles 1, 2, 3, 4 are allowed.")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     output_path = ROOT / args.output
 
-    print(f"Generating video: {STYLE_NAMES[style]}")
+    print(f"Generating upgraded video: {STYLE_NAMES[style]}")
     print(f"Style number: {style}")
     print(f"Seed: {seed}")
     print(f"Output: {output_path.relative_to(ROOT)}")
@@ -497,9 +670,9 @@ def main():
     update_pending(style, seed, output_path, video_hash)
 
     print("")
-    print("VIDEO GENERATED")
+    print("UPGRADED VIDEO GENERATED")
     print("File: out/test.mp4")
-    print("This file is silent for now. Audio comes in Step 3.")
+    print("This file is still silent. Sound effects come next.")
     print("No upload code exists yet.")
 
 
