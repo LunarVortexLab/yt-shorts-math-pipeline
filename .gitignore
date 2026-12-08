@@ -1,1 +1,24 @@
 
+.env
+.env.*
+secrets/
+credentials/
+token.json
+client_secret*.json
+oauth*.json
+*.pem
+*.key
+out/
+*.mp4
+*.mov
+*.wav
+*.aac
+*.mp3
+pycache/
+*.pyc
+.venv/
+venv/
+*.log
+logs/
+telegram_updates.json
+youtube_response.json
