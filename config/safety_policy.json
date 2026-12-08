@@ -1,1 +1,20 @@
-
+{
+  "fail_closed": true,
+  "never_upload_without_approval": true,
+  "first_cloud_run_dry_run": true,
+  "first_youtube_upload_visibility": "private",
+  "allowed_styles": [1, 2, 3, 4],
+  "blocked_styles": [5],
+  "approval_timeout_minutes": 180,
+  "reject_means_no_upload": true,
+  "regenerate_means_no_upload": true,
+  "timeout_means_no_upload": true,
+  "error_means_no_upload": true,
+  "require_video_hash_match": true,
+  "require_matching_run_id": true,
+  "require_matching_nonce": true,
+  "require_matching_telegram_user": true,
+  "require_matching_telegram_chat": true,
+  "secrets_must_exist_only_in_github_secrets": true,
+  "never_print_secrets": true
+}
